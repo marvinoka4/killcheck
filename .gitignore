@@ -12,3 +12,6 @@ video.txt
 .killcheck/
 build/
 dist/
+
+# Private working notes
+.claude-private/

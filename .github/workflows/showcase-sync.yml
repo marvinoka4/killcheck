@@ -1,0 +1,110 @@
+# Publishes this project's public showcase page to marvinoka4.github.io.
+#
+# Copies ONLY showcase/project.md (to _projects/killcheck.md) and the image
+# files directly inside showcase/ (to assets/killcheck/) in the site repo.
+# Nothing outside showcase/ is checked out, so nothing else can be copied.
+#
+# Needs a repository secret SHOWCASE_TOKEN: a fine-grained token with
+# Contents read and write on marvinoka4/marvinoka4.github.io only.
+
+name: Showcase sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "showcase/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: showcase-sync
+  cancel-in-progress: false
+
+env:
+  SLUG: killcheck
+  SITE_REPO: marvinoka4/marvinoka4.github.io
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check the token is set
+        id: token
+        env:
+          TOKEN: ${{ secrets.SHOWCASE_TOKEN }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "::error::SHOWCASE_TOKEN is not set in this repository."
+            exit 1
+          else
+            echo "::warning::SHOWCASE_TOKEN is not set yet, so the showcase was not synced."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the showcase folder only
+        if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@v4
+        with:
+          path: source
+          sparse-checkout: |
+            showcase/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Check out the showcase site
+        if: steps.token.outputs.present == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SITE_REPO }}
+          token: ${{ secrets.SHOWCASE_TOKEN }}
+          path: site
+
+      - name: Copy project page and images
+        if: steps.token.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          src="source/showcase"
+          test -f "$src/project.md" || { echo "::error::showcase/project.md is missing"; exit 1; }
+
+          mkdir -p site/_projects
+          cp "$src/project.md" "site/_projects/${SLUG}.md"
+
+          # Replace the project's asset folder with the images in showcase/.
+          # Regular files only (no symlinks), top level only.
+          rm -rf "site/assets/${SLUG}"
+          mkdir -p "site/assets/${SLUG}"
+          find "$src" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \
+            -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.avif' \) \
+            -exec cp {} "site/assets/${SLUG}/" \;
+
+          ls -la "site/_projects/${SLUG}.md" "site/assets/${SLUG}"
+
+      - name: Commit and push to the showcase site
+        if: steps.token.outputs.present == 'true'
+        working-directory: site
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "_projects/${SLUG}.md" "assets/${SLUG}"
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "Update ${SLUG} from ${GITHUB_REPOSITORY}@${GITHUB_SHA::7}"
+          # Other projects may sync at the same time, so retry on a race.
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD; then exit 0; fi
+            echo "Push rejected, rebasing and retrying ($attempt)"
+            sleep $((attempt * 3))
+            git pull --rebase origin "$(git rev-parse --abbrev-ref HEAD)"
+          done
+          echo "::error::Could not push after 5 attempts"
+          exit 1
